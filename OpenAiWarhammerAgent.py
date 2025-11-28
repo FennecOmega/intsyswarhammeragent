@@ -255,101 +255,71 @@ class AgentManager:
     def _get_tool_schemas(self) -> List[Dict[str, Any]]:
         return [{"type": "function", "function": t.get_schema()} for t in self.tools]
 
-    def _call_openai_with_retry_stream(self, messages: List[Dict[str, str]]):
+    def _call_openai_stream(self, messages: List[Dict[str, str]]) -> Dict[str, Any]:
         """
-        Stream tokens from the OpenAI API while handling transient HTTP errors and rate limit responses.
-        Returns the assistant message object or raises on unrecoverable errors.
+        Streaming call using the current OpenAI SDK.
+        Returns assistant_message with 'content' and 'tool_calls'.
         """
-        def do_call():
-            # depending on SDK version, the stream API might differ
-            # this implementation uses the OpenAI client streaming interface
-            stream = self.openai_client.chat.completions.stream(
+        assistant_message = {"role": "assistant", "content": "", "tool_calls": []}
+        buffer_parts: List[str] = []
+
+        try:
+            # Use context manager for streaming
+            with self.openai_client.chat.completions.stream(
                 model=self.model,
                 messages=messages,
                 tools=self._get_tool_schemas(),
                 tool_choice="auto",
-                temperature=0.1,
-            )
-            return stream
+                temperature=0.1
+            ) as stream:
 
-        # Use retry wrapper to re-establish stream on transient errors
-        stream_iterable = retry_with_backoff(
-            lambda: do_call(),
-            attempts=4,
-            initial_delay=1.0,
-            allowed_exceptions=(Exception,),
-        )
+                for event in stream:
+                    # Most SDKs send text as response.output_text.delta
+                    if getattr(event, "type", "") == "response.output_text.delta":
+                        delta = getattr(event, "delta", "")
+                        if delta:
+                            print(delta, end="", flush=True)
+                            buffer_parts.append(delta)
+                    # Capture tool calls if present
+                    elif getattr(event, "type", "") == "response.tool_call":
+                        tool_call = getattr(event, "tool_call", None)
+                        if tool_call:
+                            assistant_message.setdefault("tool_calls", []).append(tool_call)
 
-        # Collect reply content while streaming to console
-        assistant_message = {"role": "assistant", "content": "", "tool_calls": []}
-        buffer_parts: List[str] = []
+            # Join the token pieces into final content
+            assistant_message["content"] = "".join(buffer_parts)
+            return assistant_message
 
-        # stream_iterable yields events; depending on SDK, events structure may vary
-        # we attempt to handle a typical event stream shape
-        for event in stream_iterable:
-            # Typical event types may include: delta tokens, tool_call start, tool_call args, completion
-            if hasattr(event, "type") and event.type == "response.delta":
-                # token piece
-                token = getattr(event, "delta", "")
-                if token:
-                    print(token, end="", flush=True)
-                    buffer_parts.append(token)
-            elif hasattr(event, "type") and event.type == "response.tool_call":
-                # tool call event
-                # For robustness, convert to a dict we can work with
-                tool_event = getattr(event, "tool_call", None)
-                if tool_event:
-                    assistant_message.setdefault("tool_calls", []).append(tool_event)
-            elif hasattr(event, "type") and event.type == "response.complete":
-                # final event
-                break
-            else:
-                # Fallback: some SDKs yield simple chunks with text in event.delta
-                delta = getattr(event, "delta", None)
-                if isinstance(delta, str):
-                    print(delta, end="", flush=True)
-                    buffer_parts.append(delta)
-                elif isinstance(delta, dict) and "content" in delta:
-                    s = delta["content"]
-                    print(s, end="", flush=True)
-                    buffer_parts.append(s)
+        except Exception as e:
+            print(f"\n[Error] Streaming failed: {e}. Falling back to non-streaming.")
+            # fallback to normal completion
+            return self._call_openai_simple(messages)
 
-        print()  # newline at end of streamed output
-        assistant_message["content"] = "".join(buffer_parts)
-        # Try to extract tool_calls if stream provided them; some SDKs put them in final message
-        if hasattr(stream_iterable, "get_last_message"):
-            last = stream_iterable.get_last_message()
-            if last and getattr(last, "tool_calls", None):
-                assistant_message["tool_calls"] = getattr(last, "tool_calls")
-        return assistant_message
-
-    def _call_openai_simple(self, messages: List[Dict[str, str]]):
+    def _call_openai_simple(self, messages: List[Dict[str, str]]) -> Dict[str, Any]:
         """
-        Non streaming fallback - returns a single assistant message dict
+        Non-streaming fallback. Returns assistant message dict.
         """
         resp = retry_with_backoff(
             lambda: self.openai_client.chat.completions.create(
-                model=self.model, messages=messages, tools=self._get_tool_schemas(), tool_choice="auto", temperature=0.1
+                model=self.model,
+                messages=messages,
+                tools=self._get_tool_schemas(),
+                tool_choice="auto",
+                temperature=0.1
             ),
             attempts=4,
             initial_delay=1.0,
             allowed_exceptions=(Exception,),
         )
         msg = resp.choices[0].message
-        # Normalize to dict
-        assistant_message = {"role": "assistant", "content": getattr(msg, "content", "")}
-        if getattr(msg, "tool_calls", None):
-            assistant_message["tool_calls"] = getattr(msg, "tool_calls")
-        else:
-            assistant_message["tool_calls"] = []
+        assistant_message = {"role": "assistant", "content": getattr(msg, "content", ""), "tool_calls": getattr(msg, "tool_calls", []) or []}
         return assistant_message
 
     def ask(self, user_prompt: str, max_turns: int = 6) -> Dict[str, Any]:
         """
         Main loop that sends user prompt, handles tool calls, and returns final assistant content.
-        If streaming is enabled, the assistant response will be printed to stdout as it arrives.
         """
-        # push system message at start of conversation
+        # start conversation with system + user message
         history: List[Dict[str, str]] = [{"role": "system", "content": self.system_message}]
         history.append({"role": "user", "content": user_prompt})
 
@@ -358,23 +328,34 @@ class AgentManager:
             turn += 1
 
             if self.streaming:
-                assistant_msg = self._call_openai_with_retry_stream(history)
+                assistant_msg = self._call_openai_stream(history)
             else:
                 assistant_msg = self._call_openai_simple(history)
 
-            # Append assistant message to history
+            # append assistant message to history
             history.append({"role": "assistant", "content": assistant_msg.get("content", "")})
 
-            # If the model asked to call tools, perform tool calls then continue loop
+            # handle tool calls
             tool_calls = assistant_msg.get("tool_calls", []) or []
 
             if tool_calls:
-                # tool_calls may be a list of dicts; handle each
                 for call in tool_calls:
-                    # Expected fields: name, id, arguments (JSON string)
-                    # Be defensive about shapes
-                    name = call.get("name") or call.get("function", {}).get("name")
-                    raw_args = call.get("arguments") or call.get("function", {}).get("arguments") or "{}"
+                    # Check if it's a tool call object
+                    if hasattr(call, "name"):
+                        name = call.name
+                    else:
+                        name = getattr(call, "function", {}).get("name")
+
+                    if hasattr(call, "arguments"):
+                        raw_args = call.arguments or "{}"
+                    else:
+                        raw_args = getattr(call, "function", {}).get("arguments") or "{}"
+
+                    # Parse JSON arguments safely
+                    try:
+                        parsed_args = json.loads(raw_args)
+                    except Exception:
+                        parsed_args = {}
                     try:
                         parsed_args = json.loads(raw_args)
                     except Exception:
@@ -384,69 +365,69 @@ class AgentManager:
                     if tool is None:
                         tool_result = {"error": f"Unknown tool {name}"}
                     else:
-                        # Run tool with simple retries
-                        def tool_exec():
+                        def exec_tool():
                             return tool.execute(**parsed_args)
 
-                        tool_result = retry_with_backoff(tool_exec, attempts=self.max_tool_retries, initial_delay=0.5)
+                        tool_result = retry_with_backoff(exec_tool, attempts=self.max_tool_retries, initial_delay=0.5)
 
-                    tool_message = {"role": "tool", "name": name, "content": json.dumps(tool_result)}
-                    history.append(tool_message)
+                    # add tool output to history for reasoning
+                    history.append({"role": "tool", "name": name, "content": json.dumps(tool_result)})
 
-                # after handling tools, ask model to continue reasoning with updated history
+                # continue conversation after tool output
                 history.append({"role": "user", "content": "Please continue with provided tool outputs."})
                 continue
 
-            # no tool calls -> final assistant answer
+            # no tool calls → final answer
             return {"final_answer": assistant_msg.get("content", ""), "history": history}
 
         return {"error": "Max turns reached"}
+
 
 # ------------------------------
 # LangGraph workflow helper
 # ------------------------------
 
 
-def build_langgraph_workflow(agent_manager: AgentManager):
-    """
-    Attempt to build a LangGraph workflow wiring the agent and tools.
-    If langgraph is not installed, return a simple dict describing the workflow.
-    """
-    try:
-        import langgraph as lg  # pip install langgraph
-    except Exception:
-        # Fallback description
-        return {
-            "workflow_type": "fallback",
-            "description": "langgraph is not installed. Install with: pip install langgraph",
-            "nodes": ["get_unit_data", "calculate_points", "agent_runner"],
-        }
+# def build_langgraph_workflow(agent_manager: AgentManager):
+#     """
+#     Attempt to build a LangGraph workflow wiring the agent and tools.
+#     If langgraph is not installed, return a simple dict describing the workflow.
+#     """
+#     try:
+#         import langgraph as lg  # pip install langgraph
+#     except Exception:
+#         # Fallback description
+#         return {
+#             "workflow_type": "fallback",
+#             "description": "langgraph is not installed. Install with: pip install langgraph",
+#             "nodes": ["get_unit_data", "calculate_points", "agent_runner"],
+#         }
 
-    # Example using a generic API of langgraph if available
-    wf = lg.Workflow(name="warhammer_agent_workflow")
+#     # Example using a generic API of langgraph if available
+#     wf = lg.Workflow(name="warhammer_agent_workflow")
 
-    # Tool nodes
-    unit_node = lg.Node(name="get_unit_data", func=lambda args: WarhammerDataTool().execute(args["unit_name"]))
-    points_node = lg.Node(name="calculate_points", func=lambda args: PointsCalculatorTool().execute(args["units"]))
+#     # Tool nodes
+#     unit_node = lg.Node(name="get_unit_data", func=lambda args: WarhammerDataTool().execute(args["unit_name"]))
+#     points_node = lg.Node(name="calculate_points", func=lambda args: PointsCalculatorTool().execute(args["units"]))
 
-    # Agent node receives user query and uses the tools
-    def agent_node_fn(inputs):
-        # inputs may contain "query" key
-        agent = agent_manager
-        result = agent.ask(inputs.get("query", ""))
-        return result
+#     # Agent node receives user query and uses the tools
+#     def agent_node_fn(inputs):
+#         # inputs may contain "query" key
+#         agent = agent_manager
+#         result = agent.ask(inputs.get("query", ""))
+#         return result
 
-    agent_node = lg.Node(name="agent_runner", func=agent_node_fn)
+#     agent_node = lg.Node(name="agent_runner", func=agent_node_fn)
 
-    wf.add_node(unit_node)
-    wf.add_node(points_node)
-    wf.add_node(agent_node)
+#     wf.add_node(unit_node)
+#     wf.add_node(points_node)
+#     wf.add_node(agent_node)
 
-    # Example wiring
-    wf.add_edge("agent_runner", "get_unit_data")
-    wf.add_edge("agent_runner", "calculate_points")
+#     # Example wiring
+#     wf.add_edge("agent_runner", "get_unit_data")
+#     wf.add_edge("agent_runner", "calculate_points")
 
-    return wf
+#     return wf
 
 
 # ------------------------------
@@ -460,10 +441,10 @@ def run_warhammer_agent(user_prompt: str, streaming: bool = True):
     agent = AgentManager(tools=[data_tool, points_tool], streaming=streaming)
 
     # Build a langgraph workflow object (or fallback description)
-    workflow = build_langgraph_workflow(agent)
+    # workflow = build_langgraph_workflow(agent)
 
     # Print some diagnostic about whether the workflow was built
-    print("Workflow:", workflow if isinstance(workflow, dict) else "langgraph workflow built")
+    # print("Workflow:", workflow if isinstance(workflow, dict) else "langgraph workflow built")
 
     # Ask the question with streaming enabled by default
     result = agent.ask(user_prompt)
@@ -476,6 +457,9 @@ def run_warhammer_agent(user_prompt: str, streaming: bool = True):
 
 
 if __name__ == "__main__":
-    prompt = "Suggest a 1000-point generic Space Marines army focused on infantry."
-    out = run_warhammer_agent(prompt, streaming=True)
-    print("Result summary:", json.dumps(out, indent=2))
+    while True:
+        user_input = input("Enter your prompt: ")
+        if user_input.lower() in ["quit", "exit"]:
+            break
+        out = run_warhammer_agent(user_input, streaming=False)
+        print("Result summary:", json.dumps(out, indent=2))
