@@ -346,7 +346,7 @@ class AgentManager:
 
                     history.append({"role": "tool", "tool_call_id": call["id"], "name": name, "content": json.dumps(tool_result)})
 
-                history.append({"role": "user", "content": "Continue with tool outputs."})
+                # history.append({"role": "user", "content": "Continue with tool outputs."})
                 continue
 
             return {"final_answer": assistant_msg.get("content", ""), "history": history}
@@ -369,11 +369,12 @@ def run_warhammer_agent(user_prompt: str, streaming: bool = True):
 
 if __name__ == "__main__":
     while True:
-        user_input = input("Enter your prompt (or 'quit'): ")
+        user_input = input("\nEnter your prompt (or 'quit'): ")
         if user_input.lower() in ["quit", "exit"]:
             break
         out = run_warhammer_agent(user_input, streaming=True)
-        print("Result:", json.dumps(out, indent=2))
+
+
 
 # For testing: Add pytest in a separate file, e.g., test_agent.py
 # Example test:
