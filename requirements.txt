@@ -3,3 +3,4 @@ python-dotenv
 langgraph
 openai
 anthropic
+defusedxml
